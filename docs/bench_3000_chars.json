@@ -1,0 +1,38 @@
+{
+  "benchmark": "3000_character_chinese_decode",
+  "date": "2026-12-24",
+  "request": {
+    "prompt_tokens": 119,
+    "max_tokens": 6000,
+    "temperature": 0.7,
+    "reasoning_budget_tokens": 1024,
+    "stream": false
+  },
+  "result": {
+    "finish_reason": "stop",
+    "content_cjk_chars": 3369,
+    "content_total_chars": 3844,
+    "reasoning_cjk_chars": 1083,
+    "completion_tokens": 3643,
+    "reasoning_tokens": 952,
+    "wall_s": 102.43,
+    "prompt_ms": 1427.6,
+    "prompt_tok_s": 83.4,
+    "predicted_ms": 100892.9,
+    "predicted_n": 3643,
+    "decode_avg_tok_s": 36.1,
+    "sampled_tok_s_mean": 36.67,
+    "sampled_tok_s_max": 54.7,
+    "sampled_tok_s_min": 8.0,
+    "sampled_tok_s_p50": 35.9,
+    "sampled_tok_s_p90": 43.6,
+    "sampled_tok_s_p95": 45.4,
+    "sampled_tok_s_p99": 51.2,
+    "tok_s_sample_count": 399,
+    "poll_interval_s": 0.25,
+    "tok_s_window_s": 2.0,
+    "draft_n": 1896,
+    "draft_n_accepted": 1272,
+    "draft_acceptance_pct": 67.1
+  }
+}

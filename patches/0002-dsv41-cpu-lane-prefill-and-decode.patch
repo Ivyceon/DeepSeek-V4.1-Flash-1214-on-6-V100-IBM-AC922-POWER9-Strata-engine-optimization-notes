@@ -1,0 +1,230 @@
+--- a/engine/src/dsv41/ds4_model.cu
++++ b/engine/src/dsv41/ds4_model.cu
+@@ -195,7 +195,7 @@
+     const bool hybrid = !pcores.empty() && !read_file("/sys/devices/cpu_atom/cpus").empty();
+     for (int n = 0; n < 64; ++n) {
+         const std::string cl = read_file("/sys/devices/system/node/node" + std::to_string(n) + "/cpulist");
+-        if (cl.empty()) break;
++        if (cl.empty()) continue;   // POWER9 AC922: CPU nodes are 0 and 8 (memory nodes 250..255), not contiguous
+         std::vector<os::Core> cores;
+         std::vector<int> seen;   // (each core once: by its first sibling)
+         for (int c : cpu_list(cl)) {
+@@ -865,6 +865,9 @@
+         std::atomic<int> left{0};                      // parts still being read
+         std::atomic<bool> bad{false};
+     };
++    // DS4_PF_CPU: host buffers for the prompt CPU offload (the chunk's x rows; the offloaded experts' outputs)
++    std::vector<float> pf_xh;
++    std::vector<float> pf_yh;
+     bool flow = false;
+     bool direct = false;                     // (Metal, unified memory) the flow reads the files straight into the ring
+     int dev = -1;                            // the device (index into devs) this chunk state belongs to
+@@ -959,6 +962,7 @@
+     int* vs_pin = nullptr;
+     int* vs_dev = nullptr;
+     std::vector<int> host_list;
++    std::vector<int> cpu_list;   // DS4_PF_CPU: CPU-lane experts computed by the CPU during prompt chunks
+     std::string name;         // "layers.N." or, for the DSpark drafter's blocks, "mtp.N."
+     int n_exp = 0, k_exp = 0; // routed experts, and how many a token takes (the drafter's: 128, 3)
+     bool mtp = false;         // a DSpark block (index stage = il - n_layers)
+@@ -8111,6 +8115,8 @@
+     size_t topk_stride() const { return (size_t) std::max(g.ix_topk, 32); }
+     size_t cand_stride() const { return (size_t) std::max(g.cand_topk, 32); }
+     size_t bm_stride() const { return (size_t) (o.max_context + 64) / std::max(1, g.cand_blk) + 64; }
++    std::mutex pfcpu_mu;              // DS4_PF_CPU: serializes the CPU lane's shared scratch across layer threads
++    cudaStream_t pfcpu_st = nullptr;  // DS4_PF_CPU: copy stream for the chunk's x / row_tok
+     static constexpr int kSlots = kWin * kPicks;   // the CPU lane's (token, expert) rows a window can need
+ 
+     // ---- the vision tower (the checkpoint's vision.* / aligner.*) on the first GPU, its weights streamed from the
+@@ -11931,6 +11937,98 @@
+     // projections as GEMMs, the attention and the indexer in slabs, the routed experts as sorted rows: the VRAM ones in
+     // place, the CPU lane's streamed in batches).  kv_only (a long prompt's first pass, Run::stop): only what the layers
+     // after it read of these rows - its compressed KV and index keys - and nothing of its own attention or experts
++    // DS4_PF_CPU: the share (0..1) of each layer's CPU-lane experts whose prompt rows the CPU computes with the
++    // multi-token kernels (dot_mt); they are not streamed to the GPU (the other CPU-lane experts are, as before).
++    static double prompt_cpu_frac() {
++        static const double f = [] {
++            const char* v = std::getenv("DS4_PF_CPU");
++            double x = v != nullptr ? std::atof(v) : 0.0;
++            if (x > 1.0) x /= 100.0;
++            return std::max(0.0, std::min(1.0, x));
++        }();
++        return f;
++    }
++    static uint32_t pf_hash(int il, int e) {
++        uint32_t x = (uint32_t) e * 0x9E3779B1u ^ (uint32_t) (il + 1) * 0x85EBCA77u;
++        x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
++        return x;
++    }
++    // The offloaded CPU-lane experts of L0 (cpu_list) have virtual slots pv_n + host_list.size() .. n_vs-1, so their
++    // sorted rows in b are the contiguous range [b[v0], b[n_vs]).  The GPU expert kernels of this layer are already
++    // enqueued on d.st; this copies the chunk's x (and the rows' tokens) on its own stream, computes the rows with
++    // the existing CPU lane (cpu_experts_iq -> dot_mt for nt>=2), waits the GPU, and combines them into c.acc.
++    bool prompt_cpu_offload(Dev& d, Chunk& c, Layer& L0, const Layer& l, int T, const std::vector<int>& b, int n_vs,
++                            std::string& err) {
++        const int n_cpu = (int) L0.cpu_list.size();
++        if (n_cpu <= 0 || L0.nm != 1 || l.mtp) return true;
++        const int v0 = L0.pv_n + (int) L0.host_list.size();
++        const int a0 = b[v0], a1 = b[n_vs];
++        const int nrows = a1 - a0;
++        if (nrows <= 0) return true;
++        const int D = g.dim;
++        std::vector<int> rt((size_t) nrows);
++        c.pf_xh.resize((size_t) T * D);
++        c.pf_yh.resize((size_t) nrows * D);
++        {
++            std::lock_guard<std::mutex> lk(pfcpu_mu);
++            if (pfcpu_st == nullptr) {
++                if (cudaStreamCreateWithFlags(&pfcpu_st, cudaStreamNonBlocking) != cudaSuccess) {
++                    err = "prompt CPU offload: creating the copy stream failed";
++                    return false;
++                }
++            }
++            CK(cudaMemcpyAsync(c.pf_xh.data(), c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, pfcpu_st));
++            CK(cudaMemcpyAsync(rt.data(), c.row_tok + a0, (size_t) nrows * 4, cudaMemcpyDeviceToHost, pfcpu_st));
++            CK(cudaStreamSynchronize(pfcpu_st));
++            const int cap = std::max(1, ent_cap(l));
++            const int max_batch = 96;   // <= kSlots (128): the CPU lane's scratch slots
++            std::vector<Ent> ents;
++            std::vector<int> rows0;
++            int slot = 0;
++            auto flush = [&]() {
++                if (ents.empty()) return;
++                cpu_experts_iq(l, c.pf_xh.data(), ents, (size_t) D, nullptr);
++                for (size_t ei = 0; ei < ents.size(); ++ei) {
++                    const Ent& en = ents[ei];
++                    for (int i = 0; i < en.n; ++i)
++                        std::memcpy(c.pf_yh.data() + (size_t) (rows0[ei] + i) * D,
++                                    c_yd.data() + (size_t) (en.slot0 + i) * D, (size_t) D * 4);
++                }
++                ents.clear();
++                rows0.clear();
++                slot = 0;
++            };
++            for (int j = 0; j < n_cpu; ++j) {
++                const int v = v0 + j;
++                const int rs = b[v] - a0, re = b[v + 1] - a0;
++                const int e = L0.cpu_list[(size_t) j];
++                for (int r = rs; r < re;) {
++                    int take = std::min(cap, re - r);
++                    if (slot + take > max_batch) flush();
++                    Ent en;
++                    en.e = e;
++                    en.n = take;
++                    en.slot0 = slot;
++                    for (int i = 0; i < take; ++i) en.tok[i] = rt[(size_t) (r + i)];
++                    ents.push_back(en);
++                    rows0.push_back(r);
++                    slot += take;
++                    r += take;
++                }
++            }
++            flush();
++        }
++        CK(cudaStreamSynchronize(d.st));   // the GPU experts' use of c.y is over
++        const int piece = std::max(1, c.C);
++        for (int p = 0; p < nrows; p += piece) {
++            const int nr = std::min(piece, nrows - p);
++            CK(cudaMemcpyAsync(c.y, c.pf_yh.data() + (size_t) p * D, (size_t) nr * D * 4, cudaMemcpyHostToDevice, d.st));
++            moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a0 + p, a0 + p + nr, D, d.st);
++            CK(cudaStreamSynchronize(d.st));
++        }
++        return true;
++    }
++
+     bool layer_chunk(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
+                      bool kv_only = false) {
+         Layer& l = member(L0, mi);
+@@ -12217,7 +12315,7 @@
+             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
+                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
+         }
+-        const int n_vs = L0.pv_n + (int) L0.host_list.size();
++        const int n_vs = L0.pv_n + (int) L0.host_list.size() + (int) L0.cpu_list.size();
+         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
+         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
+         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
+@@ -12363,6 +12461,7 @@
+             v_done = v_to;
+         }
+         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
++        if (!prompt_cpu_offload(d, c, L0, l, T, b, n_vs, err)) return false;
+         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+         CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+@@ -12372,16 +12471,35 @@
+ 
+     // the CPU lane's experts of every layer, in index order, and each expert's virtual slot (before a chunk)
+     void plan_streams() {
++        const double pfc = prompt_cpu_frac();
+         for (Layer& l : L) {
+             if (l.mtp || l.vs_pin == nullptr) continue;
+             l.host_list.clear();
++            l.cpu_list.clear();
++            const bool offload = pfc > 0.0 && l.nm == 1;
++            const uint32_t thr = (uint32_t) (pfc * 16777216.0);
+             for (int e = 0; e < l.n_exp; ++e)
+-                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) l.host_list.push_back(e);
++                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) {
++                    if (offload && (pf_hash(l.il, e) & 0xFFFFFFu) < thr) l.cpu_list.push_back(e);
++                    else l.host_list.push_back(e);
++                }
++            std::vector<int> vs((size_t) l.n_exp, -1);
++            for (int e = 0; e < l.n_exp; ++e)
++                if (l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.pv_n) vs[(size_t) e] = l.slot[(size_t) e];
++            int j = 0;
++            for (int e : l.host_list) vs[(size_t) e] = l.pv_n + j++;
++            for (int e : l.cpu_list) vs[(size_t) e] = l.pv_n + j++;
+             for (int m = 0; m < l.nm; ++m) {   // (a group's members: each its own copy)
+                 Layer& x = member(l, m);
+-                int j = 0;
+-                for (int e = 0; e < l.n_exp; ++e)
+-                    x.vs_pin[e] = l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.pv_n ? l.slot[(size_t) e] : l.pv_n + j++;
++                for (int e = 0; e < l.n_exp; ++e) x.vs_pin[e] = vs[(size_t) e];
++            }
++            if (l.cpu_list.size() > 0) {
++                static bool said = false;
++                if (!said) {
++                    said = true;
++                    std::fprintf(stderr, "ds4: prompt CPU offload: %.1f%% of the CPU-lane experts per layer (DS4_PF_CPU)\n",
++                                 pfc * 100.0);
++                }
+             }
+         }
+     }
+--- a/engine/src/dsv41/ds4_gg_cpu.cpp
++++ b/engine/src/dsv41/ds4_gg_cpu.cpp
+@@ -70,6 +70,20 @@
+     }
+     const CachedType c = cached_type(type);
+     if (dbg()) std::fprintf(stderr, "ds4 cpu dots type %d n %d rows %d..%d nt %d\n", type, n, r0, r1, nt);
++#if defined(__POWER9_VECTOR__)
++    // POWER9: dot_mt's VSX row kernels handle one row-token too, and IQ2_XXS has no single-token VSX dot
++    // at all (the generic one is scalar).  DS4_CPU_MT1=0 keeps the old single-token path for an A/B.
++    static const bool ppc_mt1 = [] {
++        const char* v = std::getenv("DS4_CPU_MT1");
++        return v == nullptr || std::atoi(v) != 0;
++    }();
++    // IQ1_S's single-token VSX dot is already as fast as the mt row kernel (0.98x), keep it there;
++    // IQ1_M (1.11x) and IQ2_XXS (4.75x, scalar single-token otherwise) take the mt row kernel.
++    if (nt == 1 && ppc_mt1 && c.dot_mt && c.dot_mt->fn && type != (int) sq::Type::IQ1_S) {
++        c.dot_mt->fn(n, w, rb, act, 1, out, r0, r1, 1.0f);
++        return;
++    }
++#endif
+     if (nt >= 2 && c.dot_mt && c.dot_mt->fn) {
+         c.dot_mt->fn(n, w, rb, act, nt, out, r0, r1, 1.0f);
+         return;
+--- a/engine/src/dsv41/CMakeLists.txt
++++ b/engine/src/dsv41/CMakeLists.txt
+@@ -186,6 +186,10 @@
+ if(MSVC)
+   target_compile_options(strata_dsv41_host PRIVATE /utf-8)
+ endif()
++if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64le|powerpc64le|ppc64|powerpc64)$")
++  # ds4_gg_cpu.cpp picks the POWER9 VSX dot_mt kernels for nt == 1 (and its __POWER9_VECTOR__ guard)
++  target_compile_options(strata_dsv41_host PRIVATE -mcpu=power9 -maltivec -mvsx)
++endif()
+ 
+ # Host unit tests (build and run with zero GPU required).
+ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_q10_test.cpp")

@@ -1,0 +1,190 @@
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -1938,6 +1938,7 @@
+         stopped = False
+         beat = time.monotonic()
+         held = NO_LINE                               # a line read while looking for a token's LP line
++        pp_done, saw_token = None, False             # prompt-read PP lines: only advancing reads count, and only before the first token
+         lines_q = self.lines if lines_q is None else lines_q   # #4451: the request's own engine's lines (a restart makes new ones)
+ 
+         def send_stop():
+@@ -1981,6 +1982,7 @@
+                             own.append((t, held))
+                         held = NO_LINE
+                 on_token(t)
++                saw_token = True
+                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
+                     send_stop()
+                     stopped = True
+@@ -1991,7 +1993,11 @@
+                     done, total = int(f[1]), int(f[2])
+                     self.progress = (done, total)
+                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+-                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
++                    # the prompt's average from its start: a repeated line while a chunk runs (same done,
++                    # longer ms) would lower it, and lines after the first token are not this prompt's
++                    if len(f) >= 5 and not saw_token and (pp_done is None or done > pp_done or (done == total and pp_done != total)):
++                        self.prefill_tok_s_mean = float(f[4])
++                        pp_done = done
+                     if on_progress is not None:
+                         on_progress(done, total)
+                 if not stopped and cancel.is_set():
+@@ -3265,6 +3271,7 @@
+             allow = picture_s                          # (a larger engine_silence_s of the person's stays: it is already above)
+         heard, read_to = time.monotonic(), 0
+         beat = heard
++        pp_done, saw_token = None, False                 # prompt-read PP lines: see _control (average from the start only)
+         stall_s = ENGINE_STALL_S or 0.0
+         stall_state: dict = {}
+         try:
+@@ -3307,6 +3314,7 @@
+                     allow = silence
+                     if cancel.is_set():
+                         return
++                    saw_token = True
+                     t = int(line[2:])
+                     if want_lp:
+                         # the engine writes the token and its `LP` line in one flush, so the line is
+@@ -3322,11 +3330,16 @@
+                 elif line.startswith("PP "):
+                     f = line.split()
+                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+-                        self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
++                        done_n, total_n = int(f[1]), int(f[2])
++                        self.progress = (done_n, total_n)       # prompt progress, one per chunk: also a heartbeat (the
+                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+-                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+-                        rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
+-                        read_to = int(f[1])
++                        # the prompt's average from its start: a repeated line while a chunk runs (same done,
++                        # longer ms) would lower it, and lines after the first token are not this prompt's
++                        if len(f) >= 5 and not saw_token and (pp_done is None or done_n > pp_done or (done_n == total_n and pp_done != total_n)):
++                            self.prefill_tok_s_mean = float(f[4])
++                            pp_done = done_n
++                        rate, chunk = self.prefill_tok_s_mean or 0.0, done_n - read_to
++                        read_to = done_n
+                         if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
+                             allow = max(silence, PP_SLACK * chunk / rate)
+                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
+@@ -12092,8 +12105,13 @@
+     svc.reasoning_loop_recovery = recovery
+     monitor_env = env if a.engine == "strata" else None
+     telemetry_backend = monitor_backend(cfg, monitor_env)
+-    svc.gpu_index = monitored_gpu(gpu_list(cfg), monitor_env, telemetry_backend)   # the card the engine runs on (#51, #4640)
+-    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
++    monitor_cards = gpu_list(cfg)
++    if not monitor_cards and dsv41_kind.is_dsv41(cfg):
++        # strata-dsv41 takes its cards as `--gpus 0,1,...` in args (not the config's "gpu"): the Monitor
++        # samples every card it runs on, as it does for a config that names them in "gpu" (#112)
++        monitor_cards = dsv41_kind.monitor_gpus(cfg)
++    svc.gpu_index = monitored_gpu(monitor_cards, monitor_env, telemetry_backend)   # the card the engine runs on (#51, #4640)
++    svc.gpu_indices = monitor_cards                     # ... or every card of a layer split (issue #112)
+     if a.engine == "strata" and groups:                 # replicas: every card of every group
+         svc.gpu_indices = [c for g in groups for c in g]
+         svc.gpu_index = svc.gpu_indices[0]
+--- a/terminal/serve/dsv41_kind.py
++++ b/terminal/serve/dsv41_kind.py
+@@ -70,6 +70,31 @@
+     return None
+ 
+ 
++def monitor_gpus(cfg: dict) -> list[int]:
++    """The cards the engine is told to use with `--gpus 0,1,...` (the dsv41 launcher takes its cards
++    from that argument, not from the config's "gpu"), as nvidia-smi numbers them, in the listed order.
++    [] when the argument is absent or malformed: the Monitor then falls back to one card."""
++    args = [str(x) for x in (cfg.get("args") or [])]
++    try:
++        from strata_control import user_args
++        mine = user_args.capture(cfg)
++        if mine:
++            args = [str(x) for x in user_args.merge(args, mine)]
++    except Exception:                                          # noqa: BLE001 - a bad override names nothing
++        pass
++    for i, a in enumerate(args):
++        raw = None
++        if a == "--gpus" and i + 1 < len(args):
++            raw = args[i + 1]
++        elif a.startswith("--gpus="):
++            raw = a.split("=", 1)[1]
++        if raw is not None and re.fullmatch(r"\d{1,3}(?:,\d{1,3})*", raw.strip()):
++            vals = [int(x) for x in raw.strip().split(",")]
++            if len(vals) == len(set(vals)) and all(0 <= v <= 255 for v in vals):
++                return vals
++    return []
++
++
+ def _strip_flag_pair(args: list[str], *flags: str) -> list[str]:
+     out: list[str] = []
+     i = 0
+--- a/terminal/serve/web/app.js
++++ b/terminal/serve/web/app.js
+@@ -417,7 +417,7 @@
+     const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
+     setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
+   } else if (live.state === "generating") {
+-    setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}));
++    setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s_mean != null ? live.tok_s_mean : live.tok_s, 1)}));
+   } else if (live.state === "unloaded") {
+     setPill("idle", tr("pill.unloaded", "Unloaded"));
+   } else {
+@@ -645,7 +645,7 @@
+     label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
+     delete prog.dataset.tone;
+     pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
+-    detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
++    detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s_mean != null ? live.tok_s_mean : live.tok_s, 1)} tok/s`;
+   } else if (live.state === "unloaded") {
+     label = "Unloaded";
+     delete prog.dataset.tone;
+@@ -659,20 +659,24 @@
+   $("state-bar").style.width = `${pct}%`;
+ 
+   // the eight cards
+-  // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
+-  // (token-weighted, the same figure the engine's DONE lines and Prometheus report). Live stays live.
++  // While a request runs the cards show its average from the start of that request, not the last rate
++  // window: decode is live.tok_s_mean (tokens since the first token / time since it; tok_s stays the
++  // moving rate for the sparkline), prefill is the engine's mean from the prompt read's start.
++  // Idle: the run's average from the server's totals (token-weighted, the same figure the engine's
++  // DONE lines and Prometheus report).
+   // #8545: a request's first token comes with the prefill, the decode rate is about the tokens after it: when every request gave one token (output_tokens == requests) the decode time is a few
+   // milliseconds of bookkeeping and the average would read thousands of tokens a second. Then there is no run average (and the last request is ignored the same way, lastDecode).
+   const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? totals.output_tokens / (totals.decode_ms / 1000) : null;
+   const readTokens = totals ? totals.prompt_tokens - (totals.reused || 0) : 0;
+   const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
+-  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : lastDecode;
++  const liveDecode = live.tok_s_mean != null ? live.tok_s_mean : live.tok_s;
++  const speed = live.state === "generating" ? liveDecode : avgDecode != null ? avgDecode : lastDecode;
+   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
+-            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : lastDecode != null ? "Decode last request" : "Decode");
++            live.state === "generating" ? "Decode · request average" : avgDecode != null ? "Decode · run average" : lastDecode != null ? "Decode last request" : "Decode");
+   const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
+                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
+   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
+-            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
++            live.state !== "idle" ? "Prefill · request average" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
+   spark("sp-speed", h.tok_s);
+   spark("sp-prefill", h.prefill_tok_s_mean);
+   if (speedWinSince !== (totals && totals.since)) { speedWin = new Map(); speedWinSince = totals && totals.since; pullSpeedWindow(); }
+--- a/terminal/serve/test_speed_average.py
++++ b/terminal/serve/test_speed_average.py
+@@ -54,9 +54,16 @@
+         self.assertEqual(cards["prefill"], ("708", "Prefill · run average"), "(90000 - 5000 reused) tokens in 120 s")
+ 
+     def test_live_values_stay_live(self):
+-        self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["speed"], ("31.5", "Decode now"))
+-        self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["prefill"], ("600", "Prefill this request"))
+-        self.assertEqual(self.cards({"state": "reading", "prefill_tok_s_mean": 820}, self.LAST, self.TOTALS)["prefill"], ("820", "Prefill now"))
++        self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["speed"], ("31.5", "Decode · request average"))
++        self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["prefill"], ("600", "Prefill · request average"))
++        self.assertEqual(self.cards({"state": "reading", "prefill_tok_s_mean": 820}, self.LAST, self.TOTALS)["prefill"], ("820", "Prefill · request average"))
++
++    def test_generating_shows_the_request_average_from_the_start(self):
++        """The live cards show the mean since this request began (tok_s_mean), not the moving rate window (tok_s)."""
++        live = {"state": "generating", "tok_s": 31.5, "tok_s_mean": 27.4, "prefill_tok_s_mean": 600}
++        cards = self.cards(live, self.LAST, self.TOTALS)
++        self.assertEqual(cards["speed"], ("27.4", "Decode · request average"))
++        self.assertEqual(cards["prefill"], ("600", "Prefill · request average"))
+ 
+     def test_single_token_last_request_is_not_a_decode_sample(self):
+         last = {**self.LAST, "output_tokens": 1, "decode_tok_s": 5000}
