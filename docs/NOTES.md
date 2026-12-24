@@ -8,10 +8,12 @@
 
 ## 关键配置
 
-- `--max-context 262144`（256K）、`--prefill-chunk 4096`、`--reserve-mib 1024`、`--threads on`、`--vision on --vision-mode cpu`、`--gpus 0,1,2,3,4,5`。
+- `--max-context 262144`（256K）、`--prefill-chunk 4096`、`--reserve-mib 1024`、`--threads on`、`--vision on --vision-mode gpu --vision-resident`、`--gpus 0,1,2,3,4,5`。
 - `DS4_PF_CPU=1.0`（Prompt CPU 分流，默认不设则关闭）。
 - 顶部 `reasoning_budget_tokens=1024`；DSpark 开着（自动发现 `dspark-*.gguf` 或 `--dspark-gguf`）。
 - 16 GB 卡上 `experts_per_word` 默认 5（top‑5）；加 `--experts 6` 可用完整 top‑6（本仓库未测）。
+- **视觉编码必须用 GPU（`--vision-mode gpu --vision-resident`）**：POWER9 CPU 上 `--vision-mode cpu` 用朴素 BF16 循环逐层跑视觉塔，1428×882 截图会占满 16 线程数分钟，看起来像 prefill 卡死（无 PP 进度、GPU 0%）。GPU 模式视觉塔仅占 CUDA0 319 MiB（FP16 TC），同一张图编码 1.04 s；代价是 CUDA0 专家槽 922 → 871（51 个转到 CPU lane），其余 5 卡不变。
+- **Prompt 复用 / thinking wrap-up**：默认 `reasoning_budget_tokens=1024` 触发的 wrap-up 第二遍与模板 `drop_thinking` 会让下一轮公共前缀比上一轮 prompt 末尾早几个 token；引擎保留旧 prompt-end mark + prompt 末尾前 32 token 的稳定恢复点（`DS4_PROMPT_TAIL_KEEP=0` 关闭）。合成 4K 验证：wrap-up 后下一轮 `reused 4,066 / 4,130`（读 64 token），prefill 0.91 s（全量 6.84 s）。面板 `Prompt reused` 应从 10–13% 明显升高；未在 70–80K 真实 Codex 上下文重测。
 - `--reserve-mib` 不要调小：128/512 时长 prefill 会刷 `ds4 iq: the light sets' scratch (64 MB) failed`；1024 稳定。
 - `--prefill-chunk`：越大 prefill 越快，但占用每个 stage 的激活/scratch 显存；本机 1024/2048/4096 初始测量 294/398/534 tok/s，选 4096。
 

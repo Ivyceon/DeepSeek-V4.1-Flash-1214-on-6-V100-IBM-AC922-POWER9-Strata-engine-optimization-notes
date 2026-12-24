@@ -205,6 +205,18 @@ DSpark 各草稿位置的保留率（日志）：位置 1：824/1,055（78%）�
 
 ---
 
+### 3.6 Prompt 复用：thinking wrap-up 后的恢复点（合成验证）
+
+- 问题：`drop_thinking=true` 时下一轮 prompt 在上一轮 prompt 末尾的模板后缀处就与历史状态分叉（`便将` 后的 ` thinking` vs `</think>`，早 1–3 token）；若中间还有 `reasoning_budget_tokens` 的 wrap-up 第二遍，会把 prompt-end 检查点覆盖掉。
+- 修复：`checkpoint(0)` 将旧 prompt-end 降级为 mark；`feed_mark()` 在 prompt 末尾前 32 token（`DS4_PROMPT_TAIL_KEEP`）保留稳定恢复点。
+- 实测（合成提示，4K 级；`reasoning_budget_tokens=1` 强制 wrap-up，`max_tokens=80`，temp 0.7）：
+  - pass1：prompt 4,099 = 0 reused + 4,099 read（6,838 ms），生成 1 token 触预算；
+  - wrap-up pass2：prompt 4,117 = 4,099 reused + 18 read（465 ms），生成 20 token（本轮回答）；
+  - 下一轮（回传 assistant content，不带 reasoning；`max_tokens=8`）：prompt **4,130 = 4,066 reused + 64 read**，prefill **910 ms**；恢复点为 prompt 末尾前 33 token（`A-33`），复用率 **98.4%**。
+- 说明：这是引擎层指标，验证了换行/模板分叉时只重读末尾几十 token；Codex 真实 70–80K 回合本次未重测，可在面板观察 `Prompt reused`。
+
+---
+
 ## 4. VSX 内核微基准与一致性
 
 **真实引擎内核（`dot_kernel` / `dot_mt_kernel`，n=5120，4 行，单线程，2000 次）**

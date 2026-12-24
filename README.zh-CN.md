@@ -38,7 +38,9 @@
   - Speed 卡运行中显示**本次请求从开始累计的平均速度**（`tok_s_mean` / 引擎从读取起点累计的 prefill 均值），不再只显示 2 秒滑动窗口；标签为 `Decode · request average` / `Prefill · request average`；空闲时仍显示整轮（自服务启动）平均。
   - PP 进度行解析只在进度前进且尚未出首 token 时更新 prefill 均值，避免同一 chunk 内重复进度把均值拉低、生成阶段被覆盖。
   - `--gpus` 列表（dsv41 用参数而非 `gpu` 字段）现在会被 monitor 识别，6 张卡全部显示（之前只显示 GPU0）。
-- **256K 上下文 + DSpark 投机解码**：`--max-context 262144`、DSpark‑3 MXFP4 drafter 默认开启、Vision 统一走 CPU 编码；默认 top‑5（16 GB 卡上引擎默认值，权重重新归一化；如需 top‑6 可加 `--experts 6`，本仓库数字均为 top‑5）。
+- **Vision 改走 GPU（修正“prefill 卡死”）**：`--vision-mode cpu` 在 POWER9 上对 1428×882 截图做朴素 BF16 视觉编码需数分钟（无 PP 进度、GPU 0%，容易被误判为 prefill 卡死）；当前配置 `--vision-mode gpu --vision-resident`，视觉塔常驻 CUDA0（FP16 Tensor Core，319 MiB），同图编码 **1.04 s**、带图请求总墙钟 **4.3 s**。代价：CUDA0 专家槽 922→871，其余 5 卡不变。
+- **Prompt 复用修复（thinking wrap-up / 省略历史思考）**：`drop_thinking=true` 时下一轮会在上轮 prompt 末尾的模板后缀（`便将` 后开/闭思考标签）处提前分叉；再加上 wrap-up 第二遍覆盖 prompt-end 检查点，`Prompt reused` 常归零并全量重读 70–80K。引擎现保留旧 prompt-end 为 mark，并在 prompt 末尾前 32 token 留稳定恢复点（`DS4_PROMPT_TAIL_KEEP`）。合成验证：强制 wrap-up 后下一轮 `4,130 = 4,066 reused + 64 read`，prefill 0.91 s（首轮全量 6.84 s），复用率 98.4%。
+- **256K 上下文 + DSpark 投机解码**：`--max-context 262144`、DSpark‑3 MXFP4 drafter 默认开启、Vision 走 GPU（FP16 TC，常驻 CUDA0）；默认 top‑5（16 GB 卡上引擎默认值，权重重新归一化；如需 top‑6 可加 `--experts 6`，本仓库数字均为 top‑5）。
 
 ---
 
@@ -59,7 +61,7 @@ patches/0002-dsv41-cpu-lane-prefill-and-decode.patch  dsv41 引擎 NUMA/Prompt C
 patches/0003-terminal-serve-speed-average-monitor.patch  WebUI 平均速度与全卡监控修复
 scripts/build-ac922.sh              ppc64le + CUDA 12.4 sm_70 构建脚本
 scripts/download-assets.sh          ModelScope 模型资源下载脚本（需自行接受模型许可）
-scripts/run-ac922-example.sh        单实例启动示例（256K、DSpark、Vision CPU、6 卡）
+scripts/run-ac922-example.sh        单实例启动示例（256K、DSpark、Vision GPU、6 卡）
 tools/bench_long_decode.py          长文 decode 测试脚本（记录采样 max/avg/分位数）
 tools/bench_prefill_scaling.py      多长度 prefill 规模测试脚本
 tools/bench_decode_scaling.py       话题/上下文 decode 测试脚本（含实时峰值采样）
@@ -113,7 +115,7 @@ CUDA_HOME=/usr/local/cuda-12.4 scripts/build-ac922.sh .
 # 产物：build-dsv41/strata-dsv41
 ```
 
-### 4. 运行（256K / DSpark / 6 卡 / Vision CPU）
+### 4. 运行（256K / DSpark / 6 卡 / Vision GPU）
 
 先用 `scripts/run-ac922-example.sh` 里的配置模板准备 `strata-ds-1214.json`（`Serve.server` 的配置文件，`env` 中带 `DS4_PF_CPU`）：
 
@@ -131,7 +133,8 @@ CUDA_HOME=/usr/local/cuda-12.4 scripts/build-ac922.sh .
     "--prefill-chunk", "4096",
     "--threads", "on",
     "--vision", "on",
-    "--vision-mode", "cpu",
+    "--vision-mode", "gpu",
+    "--vision-resident",
     "--reserve-mib", "1024"
   ],
   "model_name": "deepseek-v4.1-flash-1214",

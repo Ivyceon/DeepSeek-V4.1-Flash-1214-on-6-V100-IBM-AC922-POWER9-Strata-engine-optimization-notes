@@ -27,7 +27,31 @@
      std::string name;         // "layers.N." or, for the DSpark drafter's blocks, "mtp.N."
      int n_exp = 0, k_exp = 0; // routed experts, and how many a token takes (the drafter's: 128, 3)
      bool mtp = false;         // a DSpark block (index stage = il - n_layers)
-@@ -8111,6 +8115,8 @@
+@@ -7581,7 +7585,22 @@
+ 
+     // the state at pos into checkpoint `slot` (the window rings and the compressors' partial groups: the rest of the
+     // state is indexed by position, and what lies past a restored position is written again)
+-    void checkpoint(int slot) { snap_into(ck[slot & 1]); }
++    void checkpoint(int slot) {
++        // A continuation pass (the thinking budget's wrap-up) ends at a new prompt end after reading a few tokens past
++        // the state; without keeping the old prompt-end checkpoint, the next turn that splits inside what the previous
++        // turn generated (the client dropped its earlier reasoning) finds no restore point before the split and reads
++        // the whole conversation again.  Demote the old ck[0] to a restore point (the marks) before slot 0 overwrites
++        // it; mark_room() makes room by LRU, and an existing mark at that position is just touched.
++        if ((slot & 1) == 0 && ck[0].pos > 0 && ck[0].pos != pos && marks_cap() > 0) {
++            if (Check* c = mark_room(ck[0].pos, false)) {
++                *c = std::move(ck[0]);
++                c->shared = false;
++                c->used = ++mark_clock;
++            }
++            ck[0].pos = -1;
++        }
++        snap_into(ck[slot & 1]);
++    }
+     void snap_into(Check& c) {
+         c.pos = pos;
+         c.win.resize(L.size());
+@@ -8111,6 +8130,8 @@
      size_t topk_stride() const { return (size_t) std::max(g.ix_topk, 32); }
      size_t cand_stride() const { return (size_t) std::max(g.cand_topk, 32); }
      size_t bm_stride() const { return (size_t) (o.max_context + 64) / std::max(1, g.cand_blk) + 64; }
@@ -36,7 +60,7 @@
      static constexpr int kSlots = kWin * kPicks;   // the CPU lane's (token, expert) rows a window can need
  
      // ---- the vision tower (the checkpoint's vision.* / aligner.*) on the first GPU, its weights streamed from the
-@@ -11931,6 +11937,98 @@
+@@ -11931,6 +11952,98 @@
      // projections as GEMMs, the attention and the indexer in slabs, the routed experts as sorted rows: the VRAM ones in
      // place, the CPU lane's streamed in batches).  kv_only (a long prompt's first pass, Run::stop): only what the layers
      // after it read of these rows - its compressed KV and index keys - and nothing of its own attention or experts
@@ -135,7 +159,7 @@
      bool layer_chunk(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
                       bool kv_only = false) {
          Layer& l = member(L0, mi);
-@@ -12217,7 +12315,7 @@
+@@ -12217,7 +12330,7 @@
              route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                    c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
          }
@@ -144,7 +168,7 @@
          CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
          moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
          CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
-@@ -12363,6 +12461,7 @@
+@@ -12363,6 +12476,7 @@
              v_done = v_to;
          }
          if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
@@ -152,7 +176,7 @@
          if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
          hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
          CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
-@@ -12372,16 +12471,35 @@
+@@ -12372,16 +12486,35 @@
  
      // the CPU lane's experts of every layer, in index order, and each expert's virtual slot (before a chunk)
      void plan_streams() {
@@ -163,14 +187,14 @@
 +            l.cpu_list.clear();
 +            const bool offload = pfc > 0.0 && l.nm == 1;
 +            const uint32_t thr = (uint32_t) (pfc * 16777216.0);
-             for (int e = 0; e < l.n_exp; ++e)
--                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) l.host_list.push_back(e);
++            for (int e = 0; e < l.n_exp; ++e)
 +                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) {
 +                    if (offload && (pf_hash(l.il, e) & 0xFFFFFFu) < thr) l.cpu_list.push_back(e);
 +                    else l.host_list.push_back(e);
 +                }
 +            std::vector<int> vs((size_t) l.n_exp, -1);
-+            for (int e = 0; e < l.n_exp; ++e)
+             for (int e = 0; e < l.n_exp; ++e)
+-                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) l.host_list.push_back(e);
 +                if (l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.pv_n) vs[(size_t) e] = l.slot[(size_t) e];
 +            int j = 0;
 +            for (int e : l.host_list) vs[(size_t) e] = l.pv_n + j++;
@@ -192,6 +216,30 @@
              }
          }
      }
+@@ -15522,6 +15655,23 @@
+     p.pm.last = -1;
+     p.halted = false;
+     p.fed_n = n;
++    // Keep a restore point a few tokens before the prompt's end as well: when the next prompt is rendered without
++    // an assistant turn's earlier reasoning (drop_thinking), its tokens diverge from this prompt inside the final
++    // template suffix (the opening/closing thinking tag), a few tokens before the end.  Without a point just
++    // before that suffix, the only checkpoints are at/after the prompt's end, none <= the common prefix, and the
++    // whole conversation is read again.  32 tokens leaves room for the suffix; restore there re-reads only that
++    // suffix plus the new turn.  (Only the prompt-end call: slot 1 with logits.)
++    static const int tail_keep = [] {
++        const char* v = std::getenv("DS4_PROMPT_TAIL_KEEP");
++        return v != nullptr ? std::max(0, std::atoi(v)) : 32;
++    }();
++    if (slot == 1 && logits_rows > 0 && tail_keep >= 2 && n > tail_keep + 2 && p.marks_cap() > 0) {
++        const int64_t at = p.pos + n - 1 - tail_keep;
++        if (at > p.pos && at < p.pos + n - 1) {
++            std::vector<std::pair<int64_t, bool>> inner{{at, false}};
++            return feed_marks(tokens, n, logits_rows, slot, inner, err);
++        }
++    }
+     const double t0 = now_ms();
+     if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && p.pick_path(n)) {   // (the last token rides along; its layers
+         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot);   // keep the state before it)
 --- a/engine/src/dsv41/ds4_gg_cpu.cpp
 +++ b/engine/src/dsv41/ds4_gg_cpu.cpp
 @@ -70,6 +70,20 @@

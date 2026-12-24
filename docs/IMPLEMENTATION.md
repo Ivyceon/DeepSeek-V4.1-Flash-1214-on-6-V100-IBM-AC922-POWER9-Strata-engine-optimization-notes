@@ -111,7 +111,7 @@ endif()
 "--max-context", "262144",      // 256K
 "--prefill-chunk", "4096",      // 初始 1024/2048/4096 = 294/398/534 tok/s；8192 在本机收益不明显
 "--threads", "on",              // 开启 CPU 线程池（实测比 off 快）
-"--vision", "on", "--vision-mode", "cpu",   // 视觉塔放 CPU，不占显存
+"--vision", "on", "--vision-mode", "gpu", "--vision-resident",  // 视觉塔放 CUDA0（FP16 TC，319 MiB 常驻）
 "--reserve-mib", "1024"         // 低于 1024 长时间 prefill 会大量报 light sets' scratch OOM
 env: { "DS4_PF_CPU": "1.0" }
 ```
@@ -122,7 +122,21 @@ env: { "DS4_PF_CPU": "1.0" }
 
 ---
 
-## 6. 已尝试并回退的改动（不属于本发布）
+## 6. Prompt 复用修复：`drop_thinking` / thinking wrap-up 后不再全量重读
+
+- 现象：Codex 等每轮回放完整历史但省略上一轮 `reasoning_content` 的客户端，服务端 `prompt_tokens` 70–80K 时面板 `Prompt reused` 只有 ~10–13%，多轮 `reused=0`、prefill 40–50 s。
+- 原因有两层：
+  1. 服务端触发 `reasoning_budget_tokens=1024` 的 thinking wrap-up 后，第二轮 pass 的 `prompt_end` 会把引擎唯一可用的 prompt-end 检查点（第一遍的 prompt 末尾 A）覆盖到 wrap-up 之后的 B，上一轮 prompt 末尾 A 丢失；
+  2. 该模型模板默认 `drop_thinking=true`：下一轮没有回放思考时，assistant 轮只渲染 content；上一轮 prompt 末尾的模板后缀（`便将` 后的 ` thinking` vs `</think>`）在最后几个 token 处不同，公共前缀 `c` 落在 A 之前（`A-k`，k 通常 1–3）。即使保留 A，`restorable(c)` 仍找不到 ≤ c 的检查点，只能从 0 全量重读。35 层之外还有 `ds4_model.cu` 的 `pin()` 只保 A-1，覆盖不了 k>1。
+- 修改（`engine/src/dsv41/ds4_model.cu`）：
+  - `Impl::checkpoint(0)`：调用时若旧 `ck[0]` 存在且位置不同，先把旧 prompt-end 检查点降级为 restore point（`mark_room()` + `std::move`，不额外拷贝），再写入新 prompt end；mark 按 LRU 最多 `marks_cap()`（默认 4）个；
+  - `Impl::feed_mark()`（slot=1、带 logits 的 prompt 末尾调用）：在 prompt 末尾前 `tail_keep`（默认 **32**，`DS4_PROMPT_TAIL_KEEP` 可调，0 关闭）处额外保留一个 restore point；走 `feed_marks` 的 chunk/windows 路径，和最终 token 的 checkpoint 同一次读取，不改变计算值；
+- 效果：下一轮即使在 prompt 末尾模板后缀处分叉，也会回退到最近恢复点（wrap-up 的下一轮实际落在 A-33），只重读末尾几十个 token + 新增轮次，而不是整个 70–80K 上下文。
+- 验证（合成，非私有语料）：重启后发送 4,099 token 长提示 + `reasoning_budget_tokens=1` 强制 wrap-up：pass1 4,099 token（生成 1 token 触预算）；pass2 `4,117 = 4,099 reused + 18 read`（生成本轮回答）；下一轮（回传 assistant content、不带 reasoning）`4,130 = 4,066 reused + 64 read`，prefill **910 ms**（首轮全量 6,838 ms），复用率 98.4%。Codex 真实 70–80K 回合本轮未重跑，需在面板观察 `Prompt reused` 上升；若需回退可设 `DS4_PROMPT_TAIL_KEEP=0` 并在 `checkpoint()` 去掉降级逻辑（或使用旧 `ds4_model.cu.bak-pre-keepckpt`）。
+
+---
+
+## 7. 已尝试并回退的改动（不属于本发布）
 
 | 尝试 | 结果 | 结论 |
 |---|---|---|

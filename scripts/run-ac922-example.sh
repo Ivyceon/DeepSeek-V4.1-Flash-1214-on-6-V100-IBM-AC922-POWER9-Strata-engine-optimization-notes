@@ -28,7 +28,8 @@ if [ ! -f "$CONFIG" ]; then
     "--prefill-chunk", "4096",
     "--threads", "on",
     "--vision", "on",
-    "--vision-mode", "cpu",
+    "--vision-mode", "gpu",
+    "--vision-resident",
     "--reserve-mib", "1024"
   ],
   "model_name": "deepseek-v4.1-flash-1214",

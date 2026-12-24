@@ -38,7 +38,9 @@ The node has only 96 GiB of VRAM, while the model's routed experts alone weigh 1
   - Speed card shows the request's running average since it started (`tok_s_mean`; engine's cumulative prompt-read mean) while active, instead of the 2‑second window; labels are `Decode · request average` / `Prefill · request average`; idle still shows the run average since server start.
   - PP progress parsing only advances the prefill mean when progress moves forward and before the first token, so repeated in-chunk reports cannot drag it down or overwrite it during generation.
   - The monitor reads the dsv41 `--gpus` card list (rather than a config `gpu` field), so all six cards are shown.
-- **256K context + DSpark speculative decoding**: `--max-context 262144`, DSpark‑3 MXFP4 drafter enabled, Vision on CPU; top‑5 is the engine default on ≤16 GiB cards (renormalised; add `--experts 6` for full top‑6 — not used in these numbers).
+- **Vision on GPU (fix for the apparent "hung prefill")**: `--vision-mode cpu` ran the naive BF16 vision tower on POWER9 for minutes on a 1428×882 screenshot (no PP progress, GPU 0%, easily mistaken for a stuck prefill); the current config uses `--vision-mode gpu --vision-resident`, keeping the FP16-TC tower on CUDA0 (319 MiB): **1.04 s** encode, **4.3 s** total for the image request. Cost: CUDA0 expert slots 922→871; other five GPUs unchanged.
+- **Prompt-reuse fix (thinking wrap-up / dropped historical reasoning)**: with `drop_thinking=true` the next turn diverges from the previous prompt inside the final template suffix (the opening vs closing thinking tag after `便将`); wrap-up also overwrote the prompt-end checkpoint, so `Prompt reused` often fell to 0 and the whole 70–80K context was re-read. The engine now demotes the old prompt end to a mark and keeps a stable restore point 32 tokens before each prompt end (`DS4_PROMPT_TAIL_KEEP`). Synthetic check: after a forced wrap-up, next turn `4,130 = 4,066 reused + 64 read`, prefill 0.91 s vs 6.84 s full read (98.4% reused).
+- **256K context + DSpark speculative decoding**: `--max-context 262144`, DSpark‑3 MXFP4 drafter enabled, Vision on GPU (FP16 TC, resident on CUDA0); top‑5 is the engine default on ≤16 GiB cards (renormalised; add `--experts 6` for full top‑6 — not used in these numbers).
 
 ---
 
@@ -59,7 +61,7 @@ patches/0002-dsv41-cpu-lane-prefill-and-decode.patch  dsv41 NUMA / prompt CPU of
 patches/0003-terminal-serve-speed-average-monitor.patch  WebUI average speed and all-card monitor fixes
 scripts/build-ac922.sh              ppc64le + CUDA 12.4 sm_70 build script
 scripts/download-assets.sh          model asset download via ModelScope (accept model licenses first)
-scripts/run-ac922-example.sh        single-instance run template (256K, DSpark, Vision CPU, 6 GPUs)
+scripts/run-ac922-example.sh        single-instance run template (256K, DSpark, Vision GPU, 6 GPUs)
 tools/bench_long_decode.py          long-form decode benchmark (max/avg/percentile samples)
 tools/bench_prefill_scaling.py      multi-length prefill scaling benchmark
 tools/bench_decode_scaling.py       topic/context decode benchmark (with live peak sampling)
@@ -99,7 +101,7 @@ python3 -m serve.server --engine strata \
   --port 47832 --host 0.0.0.0
 ```
 
-Key config: `--gpus 0,1,2,3,4,5 --max-context 262144 --prefill-chunk 4096 --threads on --vision on --vision-mode cpu --reserve-mib 1024`, `env: {"DS4_PF_CPU": "1.0"}`, `arch: "deepseek41"`, `reasoning_budget_tokens: 1024`. WebUI: `http://<host>:47832/`.
+Key config: `--gpus 0,1,2,3,4,5 --max-context 262144 --prefill-chunk 4096 --threads on --vision on --vision-mode gpu --vision-resident --reserve-mib 1024`, `env: {"DS4_PF_CPU": "1.0"}`, `arch: "deepseek41"`, `reasoning_budget_tokens: 1024`. WebUI: `http://<host>:47832/`.
 
 ---
 
